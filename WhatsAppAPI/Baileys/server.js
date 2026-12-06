@@ -1,4 +1,4 @@
-// ABM_WHATSAPP_API_VERSION=1.0.2
+// ABM_WHATSAPP_API_VERSION=1.0.3
 import express from 'express';
 import cors from 'cors';
 import qrcode from 'qrcode';
