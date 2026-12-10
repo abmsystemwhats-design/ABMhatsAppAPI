@@ -1,4 +1,4 @@
-// ABM_WHATSAPP_API_VERSION=1.0.4
+// ABM_WHATSAPP_API_VERSION=1.0.3
 import express from 'express';
 import cors from 'cors';
 import qrcode from 'qrcode';
@@ -18,8 +18,7 @@ import {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname  = path.dirname(__filename);
 
-const API_VERSION = '1.0.4';
-console.log('[INIT] Baileys v7 loaded (ESM) - API ' + API_VERSION);
+console.log('[INIT] Baileys v7 loaded (ESM)');
 
 const app = express();
 app.use(cors());
@@ -32,7 +31,6 @@ function log(l, m) {
 
 const PORT    = parseInt(process.env.PORT || '8080', 10);
 const SESSION = process.env.SESSION_NAME || 'default';
-const API_KEY = process.env.API_KEY || '';
 const AUTH    = path.join(__dirname, 'baileys_auth', 'session-' + SESSION);
 
 let sock      = null;
@@ -44,26 +42,6 @@ let timer     = null;
 let lastAct   = Date.now();
 let qrTries   = 0;
 let attempts  = 0;
-
-// منع تكرار معالجة نفس الرسالة
-const seenIds = new Set();
-function isDuplicate(id) {
-  if (!id) return false;
-  if (seenIds.has(id)) return true;
-  seenIds.add(id);
-  if (seenIds.size > 500) seenIds.delete(seenIds.values().next().value);
-  return false;
-}
-
-// ═══════════════════════════════════════════════════════════
-// 🔐 حماية اختيارية: تُفعّل فقط إذا تم ضبط API_KEY
-// ═══════════════════════════════════════════════════════════
-app.use((req, res, next) => {
-  if (!API_KEY || req.path === '/health') return next();
-  const k = req.headers['x-api-key'] || req.query.key;
-  if (k === API_KEY) return next();
-  res.status(401).json({ status: 'error', message: 'Unauthorized' });
-});
 
 const wait = ms => new Promise(r => setTimeout(r, ms));
 
@@ -114,43 +92,6 @@ async function getVersion() {
     log('WARNING', 'Version fetch: ' + e.message);
   }
   return undefined;
-}
-
-// ═══════════════════════════════════════════════════════════
-// 🧩 دوال مساعدة لمعالجة الرسائل الواردة
-// ═══════════════════════════════════════════════════════════
-function extractText(m) {
-  if (!m) return '';
-  m = m.ephemeralMessage?.message
-   || m.viewOnceMessage?.message
-   || m.documentWithCaptionMessage?.message
-   || m;
-  return m.conversation
-      || m.extendedTextMessage?.text
-      || m.imageMessage?.caption
-      || m.videoMessage?.caption
-      || m.documentMessage?.caption
-      || m.buttonsResponseMessage?.selectedButtonId
-      || m.listResponseMessage?.singleSelectReply?.selectedRowId
-      || m.templateButtonReplyMessage?.selectedId
-      || '';
-}
-
-const cleanPhone = jid => String(jid || '').split('@')[0].split(':')[0];
-
-async function resolveLid(msg, jid) {
-  const alt = msg.key.remoteJidAlt
-           || msg.key.participantAlt
-           || msg.key.senderPn
-           || '';
-  if (alt && alt.includes('@s.whatsapp.net')) return cleanPhone(alt);
-
-  // محاولة أخيرة عبر خريطة LID الداخلية في Baileys v7
-  try {
-    const pn = await sock?.signalRepository?.lidMapping?.getPNForLID(jid);
-    if (pn) return cleanPhone(pn);
-  } catch {}
-  return '';
 }
 
 async function boot() {
@@ -270,36 +211,49 @@ async function boot() {
 
       for (const msg of messages) {
         try {
-          // تجاهل رسائلنا + المجموعات + الحالات
-          if (msg.key.fromMe) continue;
-          const jid = msg.key.remoteJid || '';
-          if (!jid || jid.includes('@g.us') || jid.includes('@broadcast') || jid === 'status@broadcast') continue;
+                // تجاهل رسائلنا + المجموعات + الحالات
+      if (msg.key.fromMe) continue;
+      const jid = msg.key.remoteJid || '';
+      if (jid.includes('@g.us') || jid.includes('@broadcast') || jid === 'status@broadcast') continue;
 
-          // منع التكرار
-          if (isDuplicate(msg.key.id)) continue;
+      // استخراج النص
+      const text = msg.message?.conversation
+                || msg.message?.extendedTextMessage?.text
+                || msg.message?.imageMessage?.caption
+                || msg.message?.videoMessage?.caption
+                || '';
 
-          // استخراج النص
-          const text = extractText(msg.message);
-          if (!text || !text.trim()) continue;
+      if (!text || !text.trim()) continue;
 
-          // معالجة LID JIDs (Baileys v7)
-          let sender = '';
-          if (jid.includes('@lid')) {
-            sender = await resolveLid(msg, jid);
-            if (!sender) {
-              log('WARNING', 'Skipping LID message (no alt): ' + jid);
-              continue;
-            }
-            log('INFO', 'LID resolved: ' + jid + ' -> ' + sender);
-          } else {
-            sender = cleanPhone(jid);
-          }
+      // ═══════════════════════════════════════════════════════════
+      // 🔧 الحل: معالجة LID JIDs (Baileys v7)
+      // ═══════════════════════════════════════════════════════════
+      let sender = '';
 
-          if (!sender) continue;
+      if (jid.includes('@lid')) {
+        // محاولة استخراج الرقم الحقيقي من الحقول البديلة
+        const altJid = msg.key.remoteJidAlt
+                    || msg.key.participantAlt
+                    || msg.key.senderPn
+                    || '';
 
-          const botPort = parseInt(process.env.BOT_PORT || '5001', 10);
+        if (altJid && altJid.includes('@s.whatsapp.net')) {
+          sender = altJid.split('@')[0];
+          log('INFO', 'LID resolved: ' + jid + ' → ' + sender);
+        } else {
+          // لا يوجد بديل — تجاهل الرسالة مع تسجيل
+          log('WARNING', 'Skipping LID message (no alt): ' + jid);
+          continue;
+        }
+      } else {
+        // JID عادي (رقم هاتف)
+        sender = jid.split('@')[0];
+      }
 
-          // إرسال إلى C# Bot Listener (مع مهلة 10 ثوانٍ)
+      if (!sender) continue;
+
+      const botPort = parseInt(process.env.BOT_PORT || '5001', 10);
+          // إرسال إلى C# Bot Listener
           fetch(`http://127.0.0.1:${botPort}/incoming`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -308,8 +262,7 @@ async function boot() {
               message: text.trim(),
               timestamp: Date.now(),
               pushName: msg.pushName || ''
-            }),
-            signal: AbortSignal.timeout(10000)
+            })
           }).catch(err => {
             log('WARNING', 'Bot forward failed: ' + err.message);
           });
@@ -340,12 +293,9 @@ app.get('/qr', (_, res) => res.json({ qr: qrData, state: curState, retry: qrTrie
 
 app.get('/status', (_, res) => res.json({
   connected, starting: booting, state: curState, engine: 'baileys',
-  version: API_VERSION,
   qrAvailable: !!qrData, qrRetry: qrTries, connectionAttempts: attempts,
   lastActivity: new Date(lastAct).toISOString()
 }));
-
-app.get('/version', (_, res) => res.json({ version: API_VERSION, engine: 'baileys' }));
 
 app.post('/check-number', async (req, res) => {
   try {
@@ -434,14 +384,13 @@ app.get('/reset', async (_, res) => {
   await wait(2000); boot().catch(() => {});
   res.json({ status: 'reset' });
 });
-
 app.get('/me', (_, res) => {
   if (!connected || !sock) {
     return res.status(503).json({ number: null, name: null });
   }
   try {
     const jid = sock.user?.id || '';
-    // مثال: 9665xxxxxxxx:xx@s.whatsapp.net
+    // جيد مثلاً: 9665xxxxxxxx:xx@s.whatsapp.net
     const number = jid.split(':')[0].split('@')[0];
     const name   = sock.user?.name || '';
     res.json({ number, name, jid });
@@ -450,7 +399,7 @@ app.get('/me', (_, res) => {
   }
 });
 
-app.get('/health', (_, res) => res.json({ status: 'ok', connected, version: API_VERSION }));
+app.get('/health', (_, res) => res.json({ status: 'ok', connected }));
 
 process.on('SIGTERM', async () => { await cleanup(); process.exit(0); });
 process.on('SIGINT',  async () => { await cleanup(); process.exit(0); });
