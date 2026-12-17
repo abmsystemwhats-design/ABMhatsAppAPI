@@ -1,6 +1,5 @@
 // ABM_WHATSAPP_API_VERSION=1.0.4
 import express from 'express';
-import cors from 'cors';
 import qrcode from 'qrcode';
 import fs from 'fs';
 import path from 'path';
@@ -21,34 +20,23 @@ const __dirname  = path.dirname(__filename);
 console.log('[INIT] Baileys v7 loaded (ESM)');
 
 const app = express();
-app.use(cors());
+
+// ═══ حماية الـ API: المفتاح ينشئه برنامج ABM ═══
+const KEY_FILE = path.join(process.env.ProgramData || 'C:\\ProgramData', 'ABMWhatsApp', 'api.key');
+app.use((req, res, next) => {
+  if (!fs.existsSync(KEY_FILE)) return next(); // نسخ العملاء القديمة
+  try {
+    if (req.get('x-api-key') === fs.readFileSync(KEY_FILE, 'utf8').trim()) return next();
+  } catch (e) { console.log('[ERROR] api.key: ' + e.message); }
+  res.status(401).json({ status: 'error', message: 'Unauthorized' });
+});
+
 app.use(express.json({ limit: '50mb' }));
 
 const logger = pino({ level: 'silent' });
 function log(l, m) {
   console.log('[' + new Date().toISOString().substr(11, 8) + '] [' + l + '] ' + m);
 }
-
-// ═══════════════════════════════════════════════════════════
-// 🔐 API Key Authentication
-// ═══════════════════════════════════════════════════════════
-const KEY_FILE = process.env.ProgramData
-  ? path.join(process.env.ProgramData, 'ABMWhatsApp', 'api.key')
-  : path.join(__dirname, 'api.key');
-
-app.use((req, res, next) => {
-  if (req.method === 'OPTIONS') return next(); // CORS preflight
-  if (!fs.existsSync(KEY_FILE)) return next(); // نسخ العملاء القديمة
-
-  try {
-    const expected = fs.readFileSync(KEY_FILE, 'utf8').trim();
-    const provided = (req.get('x-api-key') || '').trim();
-    if (expected && provided && provided === expected) return next();
-  } catch (e) {
-    log('ERROR', 'API key read: ' + e.message);
-  }
-  res.status(401).json({ error: 'unauthorized' });
-});
 
 const PORT    = parseInt(process.env.PORT || '8080', 10);
 const SESSION = process.env.SESSION_NAME || 'default';
@@ -74,7 +62,10 @@ function sched(ms) {
   if (timer) return;
   ms = Math.max(ms, 5000);
   log('INFO', 'Restart in ' + (ms / 1000) + 's');
-  timer = setTimeout(() => { timer = null; boot().catch(() => {}); }, ms);
+  timer = setTimeout(() => {
+    timer = null;
+    boot().catch(() => {});
+  }, ms);
 }
 
 function unsched() {
@@ -83,7 +74,10 @@ function unsched() {
 
 function wipe() {
   log('INFO', 'Wiping session...');
-  connected = false; qrData = ''; qrTries = 0; curState = 'wiped';
+  connected = false;
+  qrData    = '';
+  qrTries   = 0;
+  curState  = 'wiped';
   try { fs.rmSync(AUTH, { recursive: true, force: true }); } catch {}
   mkAuth();
 }
@@ -117,7 +111,8 @@ async function boot() {
 
   if (attempts > 10) {
     log('ERROR', 'Too many attempts. Wait 5 min...');
-    attempts = 0; booting = false;
+    attempts = 0;
+    booting = false;
     setTimeout(() => boot().catch(() => {}), 300000);
     return;
   }
@@ -167,12 +162,14 @@ async function boot() {
       const { qr, connection, lastDisconnect } = u;
 
       if (qr) {
-        qrTries++; attempts = 0;
+        qrTries++;
+        attempts = 0;
         log('INFO', 'QR received (' + qrTries + '/5)');
         if (qrTries > 5) { wipe(); sched(10000); return; }
         try {
           qrData = await qrcode.toDataURL(qr, { errorCorrectionLevel: 'M', margin: 2, scale: 6 });
-          connected = false; curState = 'qr';
+          connected = false;
+          curState = 'qr';
         } catch (e) { log('ERROR', 'QR gen: ' + e.message); }
         return;
       }
@@ -214,42 +211,56 @@ async function boot() {
 
     sock.ev.on('creds.update', saveCreds);
 
+    // ═══════════════════════════════════════════════════════════
+    // 🤖 استقبال الرسائل الواردة وإرسالها إلى Bot Listener (C#)
+    // ═══════════════════════════════════════════════════════════
     sock.ev.on('messages.upsert', async ({ messages, type }) => {
       lastAct = Date.now();
       if (type !== 'notify') return;
 
       for (const msg of messages) {
         try {
+          // تجاهل رسائلنا + المجموعات + الحالات
           if (msg.key.fromMe) continue;
           const jid = msg.key.remoteJid || '';
           if (jid.includes('@g.us') || jid.includes('@broadcast') || jid === 'status@broadcast') continue;
 
+          // استخراج النص
           const text = msg.message?.conversation
                     || msg.message?.extendedTextMessage?.text
                     || msg.message?.imageMessage?.caption
                     || msg.message?.videoMessage?.caption
                     || '';
+
           if (!text || !text.trim()) continue;
 
+          // 🔧 معالجة LID JIDs (Baileys v7)
           let sender = '';
+
           if (jid.includes('@lid')) {
+            // محاولة استخراج الرقم الحقيقي من الحقول البديلة
             const altJid = msg.key.remoteJidAlt
                         || msg.key.participantAlt
                         || msg.key.senderPn
                         || '';
+
             if (altJid && altJid.includes('@s.whatsapp.net')) {
               sender = altJid.split('@')[0];
               log('INFO', 'LID resolved: ' + jid + ' → ' + sender);
             } else {
+              // لا يوجد بديل — تجاهل الرسالة مع تسجيل
               log('WARNING', 'Skipping LID message (no alt): ' + jid);
               continue;
             }
           } else {
+            // JID عادي (رقم هاتف)
             sender = jid.split('@')[0];
           }
+
           if (!sender) continue;
 
           const botPort = parseInt(process.env.BOT_PORT || '5001', 10);
+          // إرسال إلى C# Bot Listener
           fetch(`http://127.0.0.1:${botPort}/incoming`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -259,7 +270,10 @@ async function boot() {
               timestamp: Date.now(),
               pushName: msg.pushName || ''
             })
-          }).catch(err => log('WARNING', 'Bot forward failed: ' + err.message));
+          }).catch(err => {
+            log('WARNING', 'Bot forward failed: ' + err.message);
+          });
+
         } catch (e) {
           log('ERROR', 'Message handler: ' + e.message);
         }
@@ -268,6 +282,7 @@ async function boot() {
 
     curState = 'initializing';
     log('INFO', 'Socket created');
+
   } catch (err) {
     connected = false; curState = 'error';
     log('ERROR', 'Boot: ' + err.message);
@@ -340,6 +355,9 @@ app.get('/restart', async (_, res) => {
   res.json({ status: 'restarting' });
 });
 
+// ═══════════════════════════════════════════════════════════
+// 🤖 Bot Reply - بدون check-number (أسرع للرد التلقائي)
+// ═══════════════════════════════════════════════════════════
 app.post('/reply', async (req, res) => {
   try {
     if (!connected || !sock)
@@ -357,7 +375,11 @@ app.post('/reply', async (req, res) => {
     const sent = await sock.sendMessage(jid, { text: message });
 
     lastAct = Date.now();
-    res.json({ status: 'sent', messageId: sent?.key?.id || '', to: jid });
+    res.json({
+      status: 'sent',
+      messageId: sent?.key?.id || '',
+      to: jid
+    });
   } catch (e) {
     log('ERROR', 'Reply: ' + e.message);
     res.status(500).json({ status: 'error', error: e.message });
@@ -371,9 +393,12 @@ app.get('/reset', async (_, res) => {
 });
 
 app.get('/me', (_, res) => {
-  if (!connected || !sock) return res.status(503).json({ number: null, name: null });
+  if (!connected || !sock) {
+    return res.status(503).json({ number: null, name: null });
+  }
   try {
     const jid = sock.user?.id || '';
+    // جيد مثلاً: 9665xxxxxxxx:xx@s.whatsapp.net
     const number = jid.split(':')[0].split('@')[0];
     const name   = sock.user?.name || '';
     res.json({ number, name, jid });
@@ -389,5 +414,4 @@ process.on('SIGINT',  async () => { await cleanup(); process.exit(0); });
 process.on('uncaughtException',  e => log('ERROR', 'Uncaught: ' + e.message));
 process.on('unhandledRejection', e => log('ERROR', 'Unhandled: ' + e));
 
-// ⬇️ محلي فقط — لا يمكن الوصول إليه من الشبكة
-app.listen(PORT, '127.0.0.1', () => log('INFO', 'SERVER_STARTED port=' + PORT + ' (127.0.0.1 only)'));
+app.listen(PORT, '127.0.0.1', () => log('INFO', 'SERVER_STARTED port=' + PORT));
