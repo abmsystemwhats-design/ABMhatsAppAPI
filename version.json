@@ -1,6 +1,6 @@
 {
-  "version": "1.0.5",
-  "releaseDate": "2026-12-06",
+  "version": "1.0.6",
+  "releaseDate": "2026-12-17",
   "notes": "الإصدار الأول المستقر",
   "changelog": [
     "دعم Baileys / Evolution API / whatsapp-web.js",
