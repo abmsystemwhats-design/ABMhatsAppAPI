@@ -1,4 +1,4 @@
-// ABM_WHATSAPP_API_VERSION=1.0.4
+// ABM_WHATSAPP_API_VERSION=1.0.5
 import express from 'express';
 import qrcode from 'qrcode';
 import fs from 'fs';
@@ -50,6 +50,7 @@ let booting   = false;
 let timer     = null;
 let lastAct   = Date.now();
 let qrTries   = 0;
+let qrAt      = 0;
 let attempts  = 0;
 
 const wait = ms => new Promise(r => setTimeout(r, ms));
@@ -58,9 +59,9 @@ function mkAuth() {
   try { fs.mkdirSync(AUTH, { recursive: true }); } catch {}
 }
 
-function sched(ms) {
+function sched(ms, min = 5000) {
   if (timer) return;
-  ms = Math.max(ms, 5000);
+  ms = Math.max(ms, min);
   log('INFO', 'Restart in ' + (ms / 1000) + 's');
   timer = setTimeout(() => {
     timer = null;
@@ -120,6 +121,7 @@ async function boot() {
   try {
     await cleanup();
     await wait(2000);
+    qrData = '';
     curState = 'starting';
     log('INFO', '=== Boot #' + attempts + ' ===');
 
@@ -135,7 +137,7 @@ async function boot() {
       printQRInTerminal: false,
       browser: Browsers.windows('Desktop'),
       connectTimeoutMs: 120000,
-      qrTimeout: 45000,
+      qrTimeout: 20000, // الرمز يبقى صالحاً نحو 20 ثانية فقط
       defaultQueryTimeoutMs: 60000,
       keepAliveIntervalMs: 25000,
       retryRequestDelayMs: 250,
@@ -168,6 +170,7 @@ async function boot() {
         if (qrTries > 5) { wipe(); sched(10000); return; }
         try {
           qrData = await qrcode.toDataURL(qr, { errorCorrectionLevel: 'M', margin: 2, scale: 6 });
+          qrAt = Date.now();
           connected = false;
           curState = 'qr';
         } catch (e) { log('ERROR', 'QR gen: ' + e.message); }
@@ -185,6 +188,7 @@ async function boot() {
 
       if (connection === 'close') {
         connected = false;
+        qrData = '';
         const code = lastDisconnect?.error?.output?.statusCode || 0;
         log('WARNING', 'Closed: ' + code);
 
@@ -199,12 +203,12 @@ async function boot() {
         } else if (code === 500 || code === DisconnectReason.badSession) {
           wipe(); sched(5000);
         } else if (code === 515 || code === DisconnectReason.restartRequired) {
-          sched(3000);
+          sched(1000, 1000); // إكمال الربط بعد مسح QR بسرعة
         } else if (code === 408 || code === DisconnectReason.timedOut) {
           sched(5000);
         } else {
-          if (attempts >= 5) wipe();
-          sched(10000);
+          // لا نمسح الجلسة هنا: انقطاع الشبكة لا يعني أن الجلسة تالفة
+          sched(Math.min(attempts * 10000, 120000));
         }
       }
     });
@@ -296,7 +300,11 @@ mkAuth();
 wait(1500).then(() => boot().catch(e => log('ERROR', e.message)));
 
 /* ===== Routes ===== */
-app.get('/qr', (_, res) => res.json({ qr: qrData, state: curState, retry: qrTries }));
+// لا نعيد إلا رمزاً حديثاً (الرمز القديم لا يصلح للمسح)
+app.get('/qr', (_, res) => {
+  const fresh = curState === 'qr' && qrData && Date.now() - qrAt < 25000;
+  res.json({ qr: fresh ? qrData : '', state: curState, retry: qrTries });
+});
 
 app.get('/status', (_, res) => res.json({
   connected, starting: booting, state: curState, engine: 'baileys',
