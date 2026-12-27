@@ -46,6 +46,20 @@ let sock      = null;
 let qrData    = '';
 let connected = false;
 let curState  = 'init';
+// ===== جهات اتصال واتساب: ذاكرة العملية فقط، لا تُكتب على القرص =====
+const waContacts = new Map();
+const lidSkipped = new Set();
+let contactsSeen = false;
+function onContacts(list) {
+  contactsSeen = true;
+  (list || []).forEach(function(c) {
+    var jid = c.phoneNumber && String(c.phoneNumber).indexOf('@s.whatsapp.net') > 0 ? c.phoneNumber : c.id;
+    if (!jid) return;
+    if (jid.indexOf('@s.whatsapp.net') < 0) { if (jid.indexOf('@lid') > 0) lidSkipped.add(jid); return; }
+    var old = waContacts.get(jid) || {};
+    waContacts.set(jid, { name: c.name || old.name || '' });
+  });
+}
 let booting   = false;
 let timer     = null;
 let lastAct   = Date.now();
@@ -79,6 +93,7 @@ function wipe() {
   qrData    = '';
   qrTries   = 0;
   curState  = 'wiped';
+  waContacts.clear(); lidSkipped.clear(); contactsSeen = false;
   try { fs.rmSync(AUTH, { recursive: true, force: true }); } catch {}
   mkAuth();
 }
@@ -214,6 +229,9 @@ async function boot() {
     });
 
     sock.ev.on('creds.update', saveCreds);
+    sock.ev.on('contacts.upsert', onContacts);
+    sock.ev.on('contacts.update', onContacts);
+    sock.ev.on('messaging-history.set', function(h) { if (h && h.contacts) onContacts(h.contacts); });
 
     // ═══════════════════════════════════════════════════════════
     // 🤖 استقبال الرسائل الواردة وإرسالها إلى Bot Listener (C#)
@@ -422,4 +440,20 @@ process.on('SIGINT',  async () => { await cleanup(); process.exit(0); });
 process.on('uncaughtException',  e => log('ERROR', 'Uncaught: ' + e.message));
 process.on('unhandledRejection', e => log('ERROR', 'Unhandled: ' + e));
 
+// ===== جهات الاتصال (قراءة فقط) =====
+app.get('/contacts', function(req, res) {
+  if (!connected || !sock) return res.status(503).json({ ok: false, error: 'Not connected' });
+  var items = [];
+  waContacts.forEach(function(c, jid) { if (c.name) items.push({ id: jid, name: c.name, number: jid.split('@')[0] }); });
+  res.json({ ok: true, engine: 'baileys', complete: false, unresolved: lidSkipped.size, count: items.length, contacts: items,
+    note: contactsSeen ? 'يعرض ما أرسله واتساب لهذه الجلسة منذ آخر تشغيل للخدمة، وقد تكون القائمة جزئية.' : 'لم يرسل واتساب جهات الاتصال لهذه الجلسة بعد. تصل عادة عند ربط الحساب لأول مرة.' });
+});
+app.get('/contacts/photo', async function(req, res) {
+  try {
+    if (!connected || !sock) return res.json({ url: null });
+    var num = String(req.query.number || '').replace(/\D/g, '');
+    var url = await sock.profilePictureUrl(num + '@s.whatsapp.net', 'preview').catch(function() { return null; });
+    res.json({ url: url || null });
+  } catch (e) { res.json({ url: null }); }
+});
 app.listen(PORT, '127.0.0.1', () => log('INFO', 'SERVER_STARTED port=' + PORT));
