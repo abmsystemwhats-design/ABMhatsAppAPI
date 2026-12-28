@@ -1,4 +1,4 @@
-// ABM_WHATSAPP_API_VERSION=1.0.5
+// ABM_WHATSAPP_API_VERSION=1.0.4
 import express from 'express';
 import qrcode from 'qrcode';
 import fs from 'fs';
